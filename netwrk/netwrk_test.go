@@ -1,11 +1,14 @@
 package netwrk
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -199,9 +202,9 @@ func TestUrlAttachQuery(t *testing.T) {
 			expected: "https://api.example.com/users",
 		},
 		{
-			name:    "empty struct",
-			baseUrl: "https://api.example.com/users",
-			params:  struct{}{},
+			name:     "empty struct",
+			baseUrl:  "https://api.example.com/users",
+			params:   struct{}{},
 			expected: "https://api.example.com/users",
 		},
 		{
@@ -217,9 +220,9 @@ func TestUrlAttachQuery(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			result := urlAttachQuery(tt.baseUrl, tt.params)
-			
+
 			// For URL query parameters, order might vary, so we need to check components
-			if tt.params == nil || (fmt.Sprintf("%T", tt.params) == "struct {}" && 
+			if tt.params == nil || (fmt.Sprintf("%T", tt.params) == "struct {}" &&
 				fmt.Sprintf("%+v", tt.params) == "{}") {
 				if result != tt.expected {
 					t.Errorf("Expected %s, got %s", tt.expected, result)
@@ -230,9 +233,9 @@ func TestUrlAttachQuery(t *testing.T) {
 					t.Errorf("Base URL not preserved in %s", result)
 				}
 				if tt.name == "simple query params" {
-					if !strings.Contains(result, "page=1") || 
-					   !strings.Contains(result, "limit=10") || 
-					   !strings.Contains(result, "name=John") {
+					if !strings.Contains(result, "page=1") ||
+						!strings.Contains(result, "limit=10") ||
+						!strings.Contains(result, "name=John") {
 						t.Errorf("Missing expected query parameters in %s", result)
 					}
 				}
@@ -385,10 +388,10 @@ func TestCallInternal_POST(t *testing.T) {
 
 func TestCallInternal_ErrorResponses(t *testing.T) {
 	tests := []struct {
-		name           string
-		statusCode     int
-		responseBody   map[string]any
-		expectedError  bool
+		name            string
+		statusCode      int
+		responseBody    map[string]any
+		expectedError   bool
 		expectedTooMany bool
 	}{
 		{
@@ -417,7 +420,7 @@ func TestCallInternal_ErrorResponses(t *testing.T) {
 			statusCode:      http.StatusPreconditionFailed,
 			responseBody:    map[string]any{"error": "Precondition failed"},
 			expectedError:   true,
-			expectedTooMany: true,
+			expectedTooMany: false,
 		},
 		{
 			name:            "500 Internal Server Error",
@@ -543,17 +546,17 @@ func TestCallInternal_UnsupportedMethod(t *testing.T) {
 
 func TestCall_WithRetry(t *testing.T) {
 	requestCount := 0
-	
+
 	// Create test server that fails first time, succeeds second time
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestCount++
-		
+
 		if requestCount == 1 {
 			// First request: return 429 (should retry)
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
-		
+
 		// Second request: succeed
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
@@ -594,7 +597,7 @@ func TestCall_WithRetry(t *testing.T) {
 
 func TestCall_PermanentError(t *testing.T) {
 	requestCount := 0
-	
+
 	// Create test server that always returns 400 (permanent error)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestCount++
@@ -632,7 +635,7 @@ func equalMaps(a, b map[string]any) bool {
 	if len(a) != len(b) {
 		return false
 	}
-	
+
 	for k, v := range a {
 		if bv, exists := b[k]; !exists {
 			return false
@@ -640,7 +643,7 @@ func equalMaps(a, b map[string]any) bool {
 			return false
 		}
 	}
-	
+
 	return true
 }
 
@@ -653,6 +656,80 @@ func equalValues(a, b any) bool {
 		}
 		return false
 	}
-	
+
 	return a == b
+}
+
+// captureLog collects what is logged while the test runs.
+func captureLog(t *testing.T) *bytes.Buffer {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	return &logged
+}
+
+func TestCall_PreconditionFailedIsNotRetried(t *testing.T) {
+	logged := captureLog(t)
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusPreconditionFailed)
+		w.Write([]byte(`{"code":"PreconditionFailed","message":{"error":2200,"message":"invalid object state"}}`))
+	}))
+	defer server.Close()
+
+	err := Call("key", NewRlHttpClient(rate.NewLimiter(rate.Inf, 1), 5000), "PUT", server.URL, []string{"task1"}, nil, map[string]any{}, nil)
+
+	if err == nil || !strings.Contains(err.Error(), "invalid object state") {
+		t.Errorf("expected Onfleet's own message, got %v", err)
+	}
+	if calls != 1 {
+		t.Errorf("expected 1 call, got %d", calls)
+	}
+	if strings.Contains(logged.String(), "ONFLEET_RATE_LIMIT") {
+		t.Errorf("a 412 must not be logged as rate limiting: %s", logged.String())
+	}
+}
+
+func TestCall_RateLimitIsLogged(t *testing.T) {
+	logged := captureLog(t)
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+
+	err := Call("key", NewRlHttpClient(rate.NewLimiter(rate.Inf, 1), 5000), "GET", server.URL, []string{"task1"}, nil, nil, nil)
+
+	if err != nil {
+		t.Errorf("expected the retry to succeed, got %v", err)
+	}
+	if !strings.Contains(logged.String(), RateLimitRetryLog) || strings.Contains(logged.String(), RateLimitDroppedLog) {
+		t.Errorf("expected a retry line and no dropped line, got %s", logged.String())
+	}
+}
+
+func TestCall_DroppedCallIsLogged(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the full 15 seconds of retries")
+	}
+	logged := captureLog(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+
+	err := Call("key", NewRlHttpClient(rate.NewLimiter(rate.Inf, 1), 5000), "GET", server.URL, []string{"task1"}, nil, nil, nil)
+
+	if err == nil {
+		t.Error("expected an error once the retries ran out")
+	}
+	if strings.Count(logged.String(), RateLimitDroppedLog) != 1 {
+		t.Errorf("expected exactly one dropped line, got %s", logged.String())
+	}
 }
