@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/cenkalti/backoff/v4"
+	"log"
 	"net/http"
 	"net/url"
 	"time"
@@ -69,6 +70,15 @@ func urlAttachQuery(baseUrl string, v any) string {
 	return URL.String()
 }
 
+// Log prefixes for Onfleet rate limiting (HTTP 429). An alert searches the logs
+// for these exact words, so change the alert too if they change.
+const (
+	// RateLimitRetryLog: Onfleet refused the call and it will be tried again.
+	RateLimitRetryLog = "ONFLEET_RATE_LIMIT_RETRY"
+	// RateLimitDroppedLog: the retries ran out, so the call was never made.
+	RateLimitDroppedLog = "ONFLEET_RATE_LIMIT_DROPPED"
+)
+
 type Caller func(
 	apiKey string,
 	rlHttpClient *RlHttpClient,
@@ -96,7 +106,15 @@ func Call(
 	exponentialBackOff.MaxElapsedTime = 15 * time.Second
 	ctx := context.Background()
 	b := backoff.WithContext(exponentialBackOff, ctx)
-	return backoff.Retry(func() error {
+	callPath := urlAttachPath(baseUrl, pathSegments...)
+	attempts := 0
+
+	logRetry := func(_ error, wait time.Duration) {
+		log.Printf("%s method=%s url=%s attempt=%d wait=%s", RateLimitRetryLog, method, callPath, attempts, wait.Round(time.Millisecond))
+	}
+
+	err := backoff.RetryNotify(func() error {
+		attempts++
 		err := callInternal(ctx, apiKey, rlHttpClient, method, baseUrl, pathSegments, queryParams, body, v, additionalHeaders)
 		if errors.Is(err, onfleet.TooManyRequestsError{}) {
 			return err
@@ -105,7 +123,12 @@ func Call(
 			return backoff.Permanent(err)
 		}
 		return nil
-	}, b)
+	}, b, logRetry)
+
+	if errors.Is(err, onfleet.TooManyRequestsError{}) {
+		log.Printf("%s method=%s url=%s attempts=%d", RateLimitDroppedLog, method, callPath, attempts)
+	}
+	return err
 }
 
 func callInternal(ctx context.Context, apiKey string, rlHttpClient *RlHttpClient, method string, baseUrl string, pathSegments []string, queryParams any, body any, v any, additionalHeaders [][2]string) error {
@@ -167,7 +190,10 @@ func callInternal(ctx context.Context, apiKey string, rlHttpClient *RlHttpClient
 		return err
 	}
 	defer response.Body.Close()
-	if response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusPreconditionFailed {
+	// Only 429 is rate limiting. 412 means Onfleet refused the change itself (for
+	// example, editing a completed task), so retrying it can't help: it falls
+	// through to ParseError and the caller gets Onfleet's own message.
+	if response.StatusCode == http.StatusTooManyRequests {
 		return onfleet.TooManyRequestsError{}
 	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
